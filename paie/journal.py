@@ -13,7 +13,9 @@ CREATE TABLE IF NOT EXISTS envois (
     email TEXT NOT NULL,
     fichier TEXT NOT NULL,
     statut TEXT NOT NULL,
-    erreur TEXT
+    erreur TEXT,
+    fournisseur TEXT DEFAULT '',
+    message_id TEXT DEFAULT ''
 );
 """
 
@@ -22,17 +24,26 @@ def _connexion(chemin_db: Path) -> sqlite3.Connection:
     chemin_db.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(chemin_db)
     conn.execute(SCHEMA)
+    # Migration additive et idempotente des bases créées avant l'ajout de ces
+    # colonnes (n'altère jamais les données existantes).
+    colonnes = {r[1] for r in conn.execute("PRAGMA table_info(envois)")}
+    if "fournisseur" not in colonnes:
+        conn.execute("ALTER TABLE envois ADD COLUMN fournisseur TEXT DEFAULT ''")
+    if "message_id" not in colonnes:
+        conn.execute("ALTER TABLE envois ADD COLUMN message_id TEXT DEFAULT ''")
     return conn
 
 
 def consigner(chemin_db: Path, periode: str, client: str, email: str,
-              fichier: str, statut: str, erreur: str = "") -> None:
+              fichier: str, statut: str, erreur: str = "",
+              fournisseur: str = "", message_id: str = "") -> None:
     with _connexion(chemin_db) as conn:
         conn.execute(
-            "INSERT INTO envois (horodatage, periode, client, email, fichier, statut, erreur)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO envois (horodatage, periode, client, email, fichier,"
+            " statut, erreur, fournisseur, message_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (datetime.now().isoformat(timespec="seconds"), periode, client,
-             email, fichier, statut, erreur),
+             email, fichier, statut, erreur, fournisseur, message_id),
         )
 
 
@@ -72,7 +83,8 @@ def resume(chemin_db: Path) -> list[tuple]:
 def historique(chemin_db: Path, limite: int = 200) -> list[tuple]:
     with _connexion(chemin_db) as conn:
         return conn.execute(
-            "SELECT horodatage, periode, client, email, fichier, statut, erreur"
+            "SELECT horodatage, periode, client, email, fichier, statut, erreur,"
+            " fournisseur, message_id"
             " FROM envois ORDER BY id DESC LIMIT ?",
             (limite,),
         ).fetchall()

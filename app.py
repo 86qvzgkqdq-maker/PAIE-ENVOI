@@ -20,7 +20,8 @@ from paie.clients import ErreurColonnes, charger_clients
 from paie.config import (MDP_APPLICATION, detecter_smtp,
                          detecter_smtp_entreprise, enregistrer_env)
 from paie.courrier import (config_manquante, envoyer, envoyer_diffusion,
-                           session_envoi, tester_connexion)
+                           fournisseur_actif, quota_info, session_envoi,
+                           tester_connexion)
 from paie.fusion import fusionner, nom_fichier_sur
 from paie.journal import (consigner, deja_envoyes, dernier_envoi, historique,
                           resume)
@@ -205,6 +206,37 @@ def _ecrire_piece(uploaded):
     chemin.write_bytes(uploaded.getvalue())
     return [chemin]
 
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _quota_cache():
+    """Quota d'envoi, mis en cache 60 s (évite d'interroger Brevo à chaque rerun)."""
+    return quota_info()
+
+
+def _afficher_quota():
+    """Bandeau indiquant le fournisseur et, en mode Brevo, le quota restant."""
+    info = _quota_cache()
+    if not info:
+        return
+    if info.get("mode") == "ovh":
+        st.caption("✉️ Envoi via **OVH SMTP** (pas de compteur de quota).")
+    elif "reste_jour" in info:
+        reste, lim, env = info["reste_jour"], info["limite_jour"], info["envoyes_jour"]
+        emoji = "🟢" if reste > 100 else ("🟡" if reste > 0 else "🔴")
+        st.caption(f"{emoji} **Brevo (gratuit)** — {env} envoyé(s) aujourd'hui · "
+                   f"**{reste}/{lim}** restant(s) aujourd'hui.")
+        if reste <= 0:
+            st.warning("Quota Brevo du jour atteint (300). Les envois au-delà repartiront "
+                       "demain après minuit — ou passez à un forfait payant pour lever la limite.")
+        elif reste < 100:
+            st.info(f"Il reste **{reste}** envoi(s) Brevo aujourd'hui. Au-delà, le surplus "
+                    "partira demain (plafond gratuit 300/jour).")
+    elif "credits" in info:
+        st.caption(f"🟢 **Brevo ({info.get('plan') or 'payant'})** — "
+                   f"{info['credits']} crédit(s) restant(s).")
+    else:
+        st.caption("🟢 Envoi via **Brevo** (API).")
+
 # ---------------------------------------------------------------- onglet : mon email
 # (rendu en premier dans le code : l'onglet Envois peut interrompre le script)
 with onglet_config:
@@ -216,6 +248,7 @@ with onglet_config:
         st.success(f"✅ Envoi actif **via Brevo** (API) — expéditeur `{_exp}`. "
                    "Envoi rapide, en boîte de réception. Les réglages SMTP ci-dessous ne servent "
                    "que si tu retires Brevo.")
+    _afficher_quota()
 
     if st.session_state.pop("config_enregistree", False):
         st.success("Configuration enregistrée ✔ — vous pouvez tester la connexion.")
@@ -353,6 +386,7 @@ with onglet_comm:
             type=["pdf", "png", "jpg", "jpeg"], key="comm_piece")
 
         st.markdown("##### 4 · Diffusion (rapide, à tous en même temps)")
+        _afficher_quota()
         taille_lot = st.number_input(
             "Destinataires par message (copie cachée)", min_value=1, max_value=1000, value=50, step=10,
             key="comm_lot",
@@ -410,15 +444,16 @@ with onglet_comm:
                 with st.spinner(f"Diffusion à {len(cibles)} destinataire(s)…"):
                     resultats = envoyer_diffusion(cibles, sujet_comm, corps_comm, pj, int(taille_lot))
                 reussis = echoues = 0
-                for lot_emails, err in resultats:
+                via = fournisseur_actif()
+                for lot_emails, err, mid in resultats:
                     for e in lot_emails:
                         c = restants.get(e)
                         nom = c.affichage if c else e
                         if err is None:
-                            consigner(JOURNAL_DB, cle, nom, e, nom_pj, "envoyé")
+                            consigner(JOURNAL_DB, cle, nom, e, nom_pj, "envoyé", "", via, mid)
                             reussis += 1
                         else:
-                            consigner(JOURNAL_DB, cle, nom, e, nom_pj, "échec", err)
+                            consigner(JOURNAL_DB, cle, nom, e, nom_pj, "échec", err, via, "")
                             echoues += 1
                 non_tente = len(cibles) - reussis - echoues
                 nb_messages = sum(1 for _, er in resultats if er is None)
@@ -460,7 +495,9 @@ with onglet_histo:
             lignes = [l for l in lignes if _intitule(l[1]) == choix]
         rows = [{"Date": (l[0] or "").replace("T", " "), "Type": _type_envoi(l[1]),
                  "Intitulé": _intitule(l[1]), "Destinataire": l[2], "Email": l[3],
-                 "Pièce": l[4], "Statut": l[5], "Erreur": l[6] or ""} for l in lignes]
+                 "Pièce": l[4], "Statut": l[5],
+                 "Via": {"brevo": "Brevo", "ovh": "OVH"}.get(l[7] if len(l) > 7 else "", ""),
+                 "Erreur": l[6] or ""} for l in lignes]
         st.dataframe(rows, use_container_width=True, hide_index=True)
         if rows:
             import csv as _csv
@@ -718,6 +755,7 @@ with onglet_envois:
         st.error("Renseignez votre email dans l'onglet **⚙️ Mon email** avant d'envoyer.")
         st.stop()
 
+    _afficher_quota()
     sujet_defaut, corps_defaut = DEFAUTS_EMAIL[mode]
     sujet_modele = st.text_input("Sujet", value=sujet_defaut)
     corps_modele = st.text_area("Message", value=corps_defaut, height=160)
@@ -759,6 +797,7 @@ with onglet_envois:
         zone = st.container()
         reussis, echoues = 0, 0
         total = len(a_envoyer)
+        via = fournisseur_actif()
         try:
             # Une seule connexion SMTP pour tout le lot (indispensable pour ~350
             # envois : rapide, et ménage le serveur). Pause courte entre chaque.
@@ -767,8 +806,8 @@ with onglet_envois:
                     client, chemins = f["client"], f["chemins"]
                     noms = " ; ".join(c.name for c in chemins)
                     try:
-                        envoyer_un(client.email, _rendre(sujet_modele, client),
-                                   _rendre(corps_modele, client), chemins)
+                        mid = envoyer_un(client.email, _rendre(sujet_modele, client),
+                                         _rendre(corps_modele, client), chemins)
                     except smtplib.SMTPServerDisconnected:
                         st.warning(f"Connexion email interrompue après {reussis} envoi(s). "
                                    "Relancez « Tout envoyer » pour reprendre "
@@ -777,12 +816,12 @@ with onglet_envois:
                     except Exception as e:
                         echoues += 1
                         consigner(JOURNAL_DB, periode, client.affichage, client.email,
-                                  noms, "échec", str(e))
+                                  noms, "échec", str(e), via, "")
                         zone.error(f"{client.affichage} ({client.email}) : {e}")
                     else:
                         reussis += 1
                         consigner(JOURNAL_DB, periode, client.affichage, client.email,
-                                  noms, "envoyé")
+                                  noms, "envoyé", "", via, mid or "")
                         zone.write(f"✅ {client.affichage} → {client.email} "
                                    f"({len(chemins)} pièce(s))")
                     barre.progress((i + 1) / total)
